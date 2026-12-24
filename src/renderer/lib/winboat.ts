@@ -129,6 +129,71 @@ async function terminateStaleFreeRDP() {
     }
 }
 
+const GUEST_HYGIENE_MARKER = path.join(WINBOAT_DIR, "guest-hygiene-v1");
+
+/**
+ * Applies the RemoteApp session hygiene registry values to guests that were installed before they were part of
+ * RDPApps.reg (the Guest Server Updater does not exist in those guests, so nothing else can deliver them):
+ *  - UseShellAppRuntimeRemoteApp=0: Windows stops re-opening the apps of the last session / startup apps as extra,
+ *    unrequested windows at logon (seen: a Seafari window and several Notepad windows stacked over the requested app);
+ *  - RemoteAppEmptySessionDisconnectTimeout=2: the session is disconnected shortly after its last window closes.
+ * It runs once, through a hidden PowerShell RemoteApp, and the guest itself writes a marker file into the shared
+ * folder (\\host.lan\Data = the user's home) when both values are really set. Effective from the next Windows boot.
+ */
+async function ensureGuestSessionHygiene(freeRDP: { file: string; defaultArgs: string[] }, credentials: string[]) {
+    if (fs.existsSync(GUEST_HYGIENE_MARKER)) return;
+    // Give up after 3 unconfirmed attempts (e.g. the shared folder is not available in this guest): each attempt can
+    // delay the launch by a few seconds, so it must not repeat forever.
+    const attemptsFile = path.join(WINBOAT_DIR, "guest-hygiene-attempts");
+    let attempts = 0;
+    try {
+        attempts = parseInt(fs.readFileSync(attemptsFile, "utf8"), 10) || 0;
+    } catch (_) {}
+    if (attempts >= 3) return;
+    const home = os.homedir();
+    const rel = path.relative(home, GUEST_HYGIENE_MARKER);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+        logger.warn("Pulsar Windows data dir is outside the home dir, cannot verify guest hygiene marker");
+        return;
+    }
+    const unc = "\\\\host.lan\\Data\\" + rel.split(path.sep).join("\\");
+    const ps = [
+        "$ErrorActionPreference='SilentlyContinue'",
+        "$p='HKLM:\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services'",
+        "$t='HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server'",
+        "if(-not (Test-Path $p)){New-Item -Path $p -Force | Out-Null}",
+        "Set-ItemProperty -Path $p -Name UseShellAppRuntimeRemoteApp -Value 0 -Type DWord",
+        "Set-ItemProperty -Path $t -Name RemoteAppEmptySessionDisconnectTimeout -Value 2 -Type DWord",
+        "if(((Get-ItemProperty $p).UseShellAppRuntimeRemoteApp -eq 0) -and ((Get-ItemProperty $t).RemoteAppEmptySessionDisconnectTimeout -eq 2)){Set-Content -Path '" + unc + "' -Value ok}",
+    ].join("; ");
+    const encoded = Buffer.from(ps, "utf16le").toString("base64");
+    const args = [
+        ...credentials,
+        "/cert:ignore",
+        "/sec:tls",
+        "/audio-mode:none",
+        "-wallpaper",
+        `/app:program:C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe,name:Pulsar setup,cmd:-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand ${encoded}`,
+    ];
+    try {
+        fs.writeFileSync(attemptsFile, String(attempts + 1));
+    } catch (_) {}
+    logger.info("Applying RemoteApp session hygiene to the guest (one time)");
+    const { spawn } = require("node:child_process") as typeof import("child_process");
+    const child = spawn(freeRDP.file, freeRDP.defaultArgs.concat(args), { stdio: "ignore" });
+    for (let i = 0; i < 80 && !fs.existsSync(GUEST_HYGIENE_MARKER); i++) {
+        await new Promise(r => setTimeout(r, 250));
+    }
+    try {
+        child.kill("SIGTERM");
+    } catch (_) {}
+    if (fs.existsSync(GUEST_HYGIENE_MARKER)) {
+        logger.info("Guest session hygiene applied (takes effect from the next Windows start)");
+    } else {
+        logger.warn("Could not confirm the guest session hygiene values; will retry on the next launch");
+    }
+}
+
 /**
  * Appends the output of a FreeRDP run to rdp-debug.log (only in RDP debug mode)
  */
@@ -979,7 +1044,14 @@ export class Winboat {
             ]);
         } else {
             args = args.filter(a => a !== "/floatbar");
-            const appCmd = app.Args && app.Args.trim() !== "" ? `,cmd:"${app.Args}"` : "";
+            // FreeRDP 3.33 rejects a double-quoted `cmd:"..."` value ("Invalid quoted argument") and the app then
+            // fails to start, so the value goes unquoted (spaces are fine); quotes are only a last resort for commas.
+            const appCmd =
+                app.Args && app.Args.trim() !== ""
+                    ? app.Args.includes(",")
+                        ? `,cmd:"${app.Args}"`
+                        : `,cmd:${app.Args}`
+                    : "";
             args = args.concat([
                 "-wallpaper",
                 "+window-drag",
@@ -1017,6 +1089,15 @@ export class Winboat {
         try {
             await terminateStaleFreeRDP();
         } catch (_) {}
+
+        if (freeRDPInstallation) {
+            try {
+                await ensureGuestSessionHygiene(freeRDPInstallation, [`/u:${username}`, `/p:${password}`, `/v:127.0.0.1`, `/port:${HOST_RDP_PORT}`]);
+                await terminateStaleFreeRDP();
+            } catch (e) {
+                logger.warn("Guest session hygiene failed:", e);
+            }
+        }
 
         if (!freeRDPInstallation) {
             logger.error("No FreeRDP installation found");
