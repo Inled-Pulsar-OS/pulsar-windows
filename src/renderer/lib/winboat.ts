@@ -104,6 +104,43 @@ const customAppCallbacks: CustomAppCallbacks = {
     },
 };
 
+
+/**
+ * Stops any running FreeRDP client: SIGTERM, wait up to 2 s for them to exit, then SIGKILL the survivors.
+ */
+async function terminateStaleFreeRDP() {
+    const { execSync } = require("node:child_process") as typeof import("child_process");
+    const alive = () => {
+        try {
+            return execSync("pgrep -x xfreerdp3 -x xfreerdp || true", { encoding: "utf8" }).trim() !== "";
+        } catch (_) {
+            return false;
+        }
+    };
+    if (!alive()) return;
+    execSync("killall -15 xfreerdp3 xfreerdp 2>/dev/null || true");
+    for (let i = 0; i < 20 && alive(); i++) {
+        await new Promise(r => setTimeout(r, 100));
+    }
+    if (alive()) {
+        logger.warn("FreeRDP did not exit after SIGTERM, sending SIGKILL");
+        execSync("killall -9 xfreerdp3 xfreerdp 2>/dev/null || true");
+        await new Promise(r => setTimeout(r, 200));
+    }
+}
+
+/**
+ * Appends the output of a FreeRDP run to rdp-debug.log (only in RDP debug mode)
+ */
+function writeRdpDebugLog(stdout: string, stderr: string) {
+    try {
+        const file = path.join(WINBOAT_DIR, "rdp-debug.log");
+        fs.appendFileSync(file, `\n===== ${new Date().toISOString()} =====\n${stdout}\n${stderr}\n`);
+    } catch (e) {
+        logger.warn("Could not write rdp-debug.log:", e);
+    }
+}
+
 const QMP_WAIT_MS = 2000;
 const FETCH_TIMEOUT = 1000;
 const GUEST_ONLINE_TIMEOUT_MS = 60_000;
@@ -963,12 +1000,22 @@ export class Winboat {
         this.appMgr?.incrementAppUsage(app);
         this.appMgr?.writeToDisk();
 
-        // Terminate any existing FreeRDP process gracefully so new window connection manages the session
+        // Opt-in RemoteApp diagnostics: `touch ~/.local/share/pulsar-windows/rdp-debug` (or PULSAR_WINDOWS_RDP_DEBUG=1)
+        // logs RAIL/window events of xfreerdp to rdp-debug.log, to report windows that become unresponsive.
+        const rdpDebug = process.env.PULSAR_WINDOWS_RDP_DEBUG === "1" || fs.existsSync(path.join(WINBOAT_DIR, "rdp-debug"));
+        if (rdpDebug) {
+            args = args.concat([
+                "/log-level:INFO",
+                "/log-filters:com.freerdp.channels.rail.client:DEBUG,com.freerdp.core.rail:DEBUG,com.freerdp.core.window:DEBUG,com.freerdp.client.x11:DEBUG",
+            ]);
+        }
+
+        // Terminate any existing FreeRDP client before starting the new one. A client left behind (xfreerdp can ignore
+        // SIGTERM while a RemoteApp session is closing) keeps its stale RemoteApp windows mapped on top of the new ones,
+        // swallowing the input: the new window looks disabled with "something invisible" over it. So: SIGTERM, wait
+        // (without blocking the renderer) until they are gone, and SIGKILL whatever is still alive.
         try {
-            const { execSync } = require("child_process");
-            execSync("killall -15 xfreerdp3 xfreerdp 2>/dev/null || true");
-            const start = Date.now();
-            while (Date.now() - start < 300) {}
+            await terminateStaleFreeRDP();
         } catch (_) {}
 
         if (!freeRDPInstallation) {
@@ -987,8 +1034,10 @@ export class Winboat {
                     ipcRenderer?.send("hide-launch-splash");
                 } catch (_) {}
             }, 2500);
-            await freeRDPInstallation.exec(args);
+            const rdpRes = await freeRDPInstallation.exec(args);
+            if (rdpDebug) writeRdpDebugLog(rdpRes.stdout, rdpRes.stderr);
         } catch (e) {
+            if (rdpDebug) writeRdpDebugLog((e as any)?.stdout ?? "", (e as any)?.stderr ?? "");
             const execError = e as ExecFileAsyncError;
             const ERRINFO_RPC_INITIATED_DISCONNECT = 0x00000001;
             const ERRINFO_LOGOFF_BY_USER = 0x0000000c;
