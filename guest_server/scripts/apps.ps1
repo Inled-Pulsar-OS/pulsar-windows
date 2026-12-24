@@ -10,6 +10,18 @@
 #------------------------------------------------------------------------------
 
 # --- Setup ---
+# RemoteApp session hygiene (also applied to guests installed before these were added to RDPApps.reg):
+# use the legacy RemoteApp shell, so Windows does not open Run/RunOnce startup apps as unrequested windows
+try {
+    $tsPolicy = "HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services"
+    if (-not (Test-Path $tsPolicy)) { New-Item -Path $tsPolicy -Force | Out-Null }
+    Set-ItemProperty -Path $tsPolicy -Name "UseShellAppRuntimeRemoteApp" -Value 0 -Type DWord -ErrorAction SilentlyContinue
+    $tsServer = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server"
+    if (Test-Path $tsServer) {
+        Set-ItemProperty -Path $tsServer -Name "RemoteAppEmptySessionDisconnectTimeout" -Value 2 -Type DWord -ErrorAction SilentlyContinue
+    }
+} catch {}
+
 # Disable Snap Assist / Snap Flyout in Windows 11
 try {
     $regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"

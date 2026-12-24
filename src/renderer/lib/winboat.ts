@@ -898,19 +898,22 @@ export class Winboat {
 
         let dpr = 1;
         let hasMultipleDisplays = false;
+        // `electron.screen` is documented as main-process only, so `require("electron").screen` may be undefined here;
+        // then the old detection never saw the second monitor and the RemoteApp session stayed limited to the
+        // primary monitor (windows could not be dragged to the other screen). Ask @electron/remote first and
+        // fall back to Chromium's own multi-screen flag.
         try {
-            const { screen } = require("electron");
-            const displays = screen?.getAllDisplays?.() || [];
-            hasMultipleDisplays = displays.length > 1;
+            const displays: any[] = require("@electron/remote").screen?.getAllDisplays?.() ?? [];
             if (displays.length > 0) {
-                dpr = Math.max(...displays.map((d: any) => d.scaleFactor || 1));
-            } else if (typeof window !== "undefined" && window.devicePixelRatio) {
-                dpr = window.devicePixelRatio;
+                hasMultipleDisplays = displays.length > 1;
+                dpr = Math.max(...displays.map(d => d.scaleFactor || 1));
             }
-        } catch (_) {
-            if (typeof window !== "undefined" && window.devicePixelRatio) {
-                dpr = window.devicePixelRatio;
-            }
+        } catch (_) {}
+        if (!hasMultipleDisplays && typeof window !== "undefined") {
+            hasMultipleDisplays = (window.screen as any)?.isExtended === true;
+        }
+        if (dpr === 1 && typeof window !== "undefined" && window.devicePixelRatio) {
+            dpr = window.devicePixelRatio;
         }
 
         const autoScaleDesktop = Math.round(dpr * 100);
