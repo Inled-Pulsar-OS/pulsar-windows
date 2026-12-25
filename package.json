@@ -1,6 +1,6 @@
 {
     "name": "pulsar-windows",
-    "version": "1.0.3",
+    "version": "1.0.4",
     "description": "Windows Subsystem & Native App Integration for Pulsar OS",
     "type": "module",
     "main": "main/main.js",

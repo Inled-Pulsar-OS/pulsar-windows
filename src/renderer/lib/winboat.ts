@@ -108,6 +108,28 @@ const customAppCallbacks: CustomAppCallbacks = {
 /**
  * Stops any running FreeRDP client: SIGTERM, wait up to 2 s for them to exit, then SIGKILL the survivors.
  */
+/**
+ * FreeRDP sends the PHYSICAL key (evdev keycode -> RDP scancode) and ignores the XKB layout options, so a macOS-style
+ * remap on the host (`ctrl:swap_lwin_lctl`, Cmd<->Ctrl) does not reach Windows: the physical Cmd key arrives there as the
+ * Windows key. In a RemoteApp session that opens an invisible Start/Search flyout which steals the keyboard focus and
+ * covers the app ("the keyboard stops answering", "something invisible on top of the window"). With that remap active,
+ * the Windows keys are sent as Ctrl so Cmd behaves like Ctrl, as it does on the host.
+ */
+function macLikeKeyRemapArgs(): string[] {
+    try {
+        const { execFileSync } = require("node:child_process") as typeof import("child_process");
+        const opts = execFileSync("gsettings", ["get", "org.gnome.desktop.input-sources", "xkb-options"], {
+            encoding: "utf8",
+            timeout: 2000,
+        });
+        if (/ctrl:swap_lwin_lctl|ctrl:swap_rwin_rctl/.test(opts)) {
+            // 0x15B / 0x15C = left / right Windows key, 0x1D = Left Ctrl (FreeRDP rejects 0x11D as a remap value)
+            return ["/kbd:remap:0x15B=0x1D,remap:0x15C=0x1D"];
+        }
+    } catch (_) {}
+    return [];
+}
+
 async function terminateStaleFreeRDP() {
     const { execSync } = require("node:child_process") as typeof import("child_process");
     const alive = () => {
@@ -1055,6 +1077,7 @@ export class Winboat {
             args = args.concat([
                 "-wallpaper",
                 "+window-drag",
+                ...macLikeKeyRemapArgs(),
                 "-grab-keyboard",
                 "-grab-mouse",
                 "/mouse:grab:off",
